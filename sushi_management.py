@@ -54,6 +54,8 @@ class ManagementPage(ttk.Frame):
         ttk.Label(form, text=self.form_title, style="Section.TLabel").grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
         for row, (column, heading) in enumerate(zip(self.columns, self.headings), start=1):
+            if column == "customer_number":
+                continue
             ttk.Label(form, text=heading, style="Panel.TLabel").grid(
                 row=row, column=0, sticky="w", padx=(0, 10), pady=5)
             if column == "available":
