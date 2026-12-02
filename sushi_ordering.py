@@ -9,6 +9,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 import pymysql
 
+from sushi_checkout import open_table_checkout
 from sushi_customer_order import OrderPage
 from sushi_login import LoginPage
 from sushi_management import CustomerPage, MenuPage
@@ -128,11 +129,11 @@ class SushiOrdering:
         body.grid(row=1, column=0, sticky="nsew")
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
+        footer = ttk.Frame(self.root, padding=(18, 0, 18, 8))
+        footer.grid(row=2, column=0, sticky="ew")
         if staff:
             self.pages = {"customers": CustomerPage(body, self), "menu": MenuPage(body, self)}
             first = "customers"
-            footer = ttk.Frame(self.root, padding=(18, 0, 18, 8))
-            footer.grid(row=2, column=0, sticky="ew")
             self.table_label = ttk.Label(footer)
             self.table_label.pack(side="left")
             self.update_table_label()
@@ -142,6 +143,8 @@ class SushiOrdering:
             self.order_page = OrderPage(body, self)
             self.pages = {"order": self.order_page}
             first = "order"
+        ttk.Button(footer, text="Table checkout", style="Accent.TButton",
+                   command=self.action(lambda: open_table_checkout(self))).pack(side="right", padx=5)
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nsew")
         self.switch_page(first, refresh=False)
@@ -331,11 +334,58 @@ class SushiOrdering:
         ttk.Label(frame, text=title, style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 10))
         return window, frame
 
+    def unpaid_tables(self):
+        if not self.staff:
+            raise ValueError("Sign in as an administrator to see other tables.")
+        with self.connect_db() as con, con.cursor() as cur:
+            cur.execute("SELECT delivery_table, COUNT(*), SUM(bill_total) FROM v_order_bill "
+                        "WHERE payment_status='Unpaid' GROUP BY delivery_table ORDER BY delivery_table")
+            return tuple(cur.fetchall())
+
+    def check_table_access(self, table_number):
+        if type(table_number) is not int or not 1 <= table_number <= MAX_TABLE_NUMBER:
+            raise ValueError("Select a table to check out.")
+        if not self.staff and (self.order_page is None or table_number != self.table_number):
+            raise ValueError("Use the device assigned to this table.")
+
+    @staticmethod
+    def read_table_bill(cur, table_number):
+        cur.execute("SELECT order_id, order_number, total_pieces, bill_total FROM v_order_bill "
+                    "WHERE delivery_table=%s AND payment_status='Unpaid' ORDER BY order_id", (table_number,))
+        return tuple(cur.fetchall())
+
+    def table_bill(self, table_number):
+        self.check_table_access(table_number)
+        with self.connect_db() as con, con.cursor() as cur:
+            return self.read_table_bill(cur, table_number)
+
+    def settle_table(self, table_number, expected_rows):
+        self.check_table_access(table_number)
+        expected_rows = tuple(expected_rows)
+        if not expected_rows:
+            return False
+        with self.connect_db() as con, con.cursor() as cur:
+            # Serialize competing confirmations and compare against the bill shown on screen.
+            cur.execute("SELECT order_id FROM sushi_order WHERE delivery_table=%s AND payment_status='Unpaid' "
+                        "ORDER BY order_id FOR UPDATE", (table_number,))
+            locked_ids = tuple(row[0] for row in cur.fetchall())
+            if locked_ids != tuple(row[0] for row in expected_rows):
+                return False
+            if self.read_table_bill(cur, table_number) != expected_rows:
+                return False
+            cur.execute("UPDATE sushi_order SET payment_status='Paid' "
+                        "WHERE delivery_table=%s AND payment_status='Unpaid' AND order_id IN %s",
+                        (table_number, locked_ids))
+            if cur.rowcount != len(locked_ids):
+                return False
+            con.commit()
+        return True
+
     def bill_report(self, order_id):
         if not self.staff and (self.order_page is None or self.order_page.current_order_id != order_id):
             raise ValueError("Select your current receipt.")
         with self.connect_db() as con, con.cursor() as cur:
-            cur.execute("SELECT customer_name, delivery_table, total_pieces, bill_total, gift, order_number "
+            cur.execute("SELECT customer_name, delivery_table, total_pieces, bill_total, gift, order_number, payment_status "
                         "FROM v_order_bill WHERE order_id=%s", (order_id,))
             bill = cur.fetchone()
             if not bill:
@@ -343,9 +393,9 @@ class SushiOrdering:
             cur.execute("SELECT food_name, quantity, unit_price, line_total FROM v_order_lines "
                         "WHERE order_id=%s ORDER BY food_name", (order_id,))
             lines = cur.fetchall()
-        name, table_number, count, total, gift, number = bill
+        name, table_number, count, total, gift, number, payment_status = bill
         window, frame = self.report_window(f"Receipt #{number}", "545x370")
-        ttk.Label(frame, text=f"{name}   ·   Table {table_number}", style="Panel.TLabel").grid(
+        ttk.Label(frame, text=f"{name}   ·   Table {table_number}   ·   {payment_status}", style="Panel.TLabel").grid(
             row=1, column=0, sticky="w", pady=(0, 8))
         area, table = make_table(frame, ("Sushi", "Pieces", "Unit price", "Amount"), (160, 65, 85, 80), 4)
         area.grid(row=2, column=0, sticky="nsew")
@@ -368,8 +418,8 @@ class SushiOrdering:
         ttk.Label(bar, text="Name or order number", style="Panel.TLabel").pack(side="left")
         entry = ttk.Entry(bar, textvariable=query, width=19)
         entry.pack(side="left", padx=6)
-        area, orders = make_table(frame, ("Order", "Customer", "Table", "Delivery", "Pieces", "Total", "Gift"),
-                                  (64, 135, 60, 100, 64, 78, 120), 5)
+        area, orders = make_table(frame, ("Order", "Customer", "Table", "Delivery", "Payment", "Pieces", "Total", "Gift"),
+                                  (55, 112, 50, 91, 84, 55, 75, 95), 5)
         area.grid(row=2, column=0, sticky="nsew")
         frame.rowconfigure(2, weight=2)
         ttk.Label(frame, text="Pieces in selected order", style="Panel.TLabel").grid(
@@ -391,7 +441,7 @@ class SushiOrdering:
             previous = orders.selection()
             term = query.get().strip()
             with self.connect_db() as con, con.cursor() as cur:
-                cur.execute("SELECT order_id, order_number, customer_name, delivery_table, delivery_status, total_pieces, "
+                cur.execute("SELECT order_id, order_number, customer_name, delivery_table, delivery_status, payment_status, total_pieces, "
                             "bill_total, gift FROM v_order_bill WHERE LOCATE(%s, customer_name)>0 "
                             "OR CAST(order_number AS CHAR)=%s ORDER BY order_number DESC", (term, term))
                 rows = cur.fetchall()

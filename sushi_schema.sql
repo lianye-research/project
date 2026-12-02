@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS sushi_order (
     delivery_table INT NOT NULL DEFAULT 0,
     delivery_status ENUM('Queued', 'Delivered') NOT NULL DEFAULT 'Queued',
     order_number INT NOT NULL DEFAULT 0,
+    payment_status ENUM('Historical', 'Unpaid', 'Paid') NOT NULL DEFAULT 'Unpaid',
+    INDEX ix_order_table_checkout (payment_status, delivery_table, order_id),
     CONSTRAINT uq_order_number UNIQUE (order_number),
     CONSTRAINT chk_order_number CHECK (order_number > 0),
     CONSTRAINT chk_order_delivery_table CHECK (delivery_table > 0),
@@ -151,6 +153,35 @@ END$$
 DELIMITER ;
 CALL upgrade_sushi_delivery();
 DROP PROCEDURE upgrade_sushi_delivery;
+
+DROP PROCEDURE IF EXISTS upgrade_sushi_checkout;
+DELIMITER $$
+CREATE PROCEDURE upgrade_sushi_checkout()
+BEGIN
+    -- Orders from before table checkout have no payment record.
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = DATABASE() AND table_name = 'sushi_order'
+                     AND column_name = 'payment_status') THEN
+        ALTER TABLE sushi_order
+            ADD COLUMN payment_status ENUM('Historical', 'Unpaid', 'Paid') NOT NULL DEFAULT 'Historical';
+    END IF;
+
+    -- Changing the default affects future inserts and preserves stored statuses.
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_schema = DATABASE() AND table_name = 'sushi_order'
+                 AND column_name = 'payment_status' AND column_default = 'Historical') THEN
+        ALTER TABLE sushi_order ALTER COLUMN payment_status SET DEFAULT 'Unpaid';
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM information_schema.statistics
+                   WHERE table_schema = DATABASE() AND table_name = 'sushi_order'
+                     AND index_name = 'ix_order_table_checkout') THEN
+        ALTER TABLE sushi_order ADD INDEX ix_order_table_checkout (payment_status, delivery_table, order_id);
+    END IF;
+END$$
+DELIMITER ;
+CALL upgrade_sushi_checkout();
+DROP PROCEDURE upgrade_sushi_checkout;
 
 -- One counter shared by every dining table. Checkout and clear-all lock row 1.
 CREATE TABLE IF NOT EXISTS sushi_order_counter (
@@ -303,10 +334,10 @@ BEGIN
             (3, 'Tuna Nigiri', 'Nigiri', 14.00, TRUE),
             (4, 'Shrimp Temaki', 'Temaki', 15.00, FALSE);
 
-        INSERT INTO sushi_order (order_id, customer_id, gift, delivery_status) VALUES
-            (1, 1, '', 'Delivered'),
-            (2, 2, 'Sticker', 'Delivered'),
-            (3, 3, '', 'Delivered');
+        INSERT INTO sushi_order (order_id, customer_id, gift, delivery_status, payment_status) VALUES
+            (1, 1, '', 'Delivered', 'Historical'),
+            (2, 2, 'Sticker', 'Delivered', 'Historical'),
+            (3, 3, '', 'Delivered', 'Historical');
 
         INSERT INTO order_piece (order_id, slot_no, food_id) VALUES
             (1, 1, 1), (1, 2, 1), (1, 3, 2),
@@ -323,12 +354,13 @@ CREATE OR REPLACE VIEW v_order_bill AS
 SELECT o.order_id, c.customer_id, c.customer_name,
        COUNT(p.slot_no) AS total_pieces,
        COALESCE(SUM(p.unit_price), 0.00) AS bill_total,
-       o.gift, o.ordered_at, o.delivery_table, o.delivery_status, o.order_number, c.customer_number
+       o.gift, o.ordered_at, o.delivery_table, o.delivery_status, o.order_number, c.customer_number,
+       o.payment_status
 FROM sushi_order AS o
 JOIN customer AS c ON c.customer_id = o.customer_id
 LEFT JOIN order_piece AS p ON p.order_id = o.order_id
 GROUP BY o.order_id, c.customer_id, c.customer_name, o.gift, o.ordered_at,
-         o.delivery_table, o.delivery_status, o.order_number, c.customer_number;
+         o.delivery_table, o.delivery_status, o.order_number, c.customer_number, o.payment_status;
 
 CREATE OR REPLACE VIEW v_order_lines AS
 SELECT p.order_id, f.food_id, f.food_name, p.unit_price,
