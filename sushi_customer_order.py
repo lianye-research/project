@@ -1,7 +1,7 @@
 import tkinter as tk
 from decimal import Decimal
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import ttk
 
 from pymysql.err import OperationalError
 
@@ -21,7 +21,6 @@ class OrderPage(ttk.Frame):
         super().__init__(parent)
         self.app = app
         self.search = tk.StringVar(self)
-        self.customer_name = tk.StringVar(self)
         self.summary = tk.StringVar(self)
         self.menu_note = tk.StringVar(self)
         self.receipt_title = tk.StringVar(self)
@@ -85,7 +84,7 @@ class OrderPage(ttk.Frame):
         heading = ttk.Frame(panel, style="Panel.TFrame")
         heading.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         ttk.Label(heading, text="Your order", style="Section.TLabel").pack(side="left")
-        ttk.Button(heading, text="Next guest", command=self.app.action(self.confirm_next_guest)).pack(side="right")
+        ttk.Button(heading, text="Next guest", command=self.app.logout).pack(side="right")
         area, self.lines = make_table(panel, ("Sushi", "Pieces", "Amount"), (150, 54, 65), height=4)
         area.grid(row=1, column=0, sticky="nsew")
         self.lines.bind("<<TreeviewSelect>>", lambda event: self.update_line_buttons())
@@ -105,8 +104,8 @@ class OrderPage(ttk.Frame):
         guest_fields.columnconfigure(0, weight=1)
         ttk.Label(guest_fields, text="Your name", style="Panel.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(guest_fields, text="Deliver to", style="Panel.TLabel").grid(row=0, column=1, sticky="w")
-        ttk.Entry(guest_fields, textvariable=self.customer_name, width=16).grid(
-            row=1, column=0, sticky="ew", padx=(0, 8), pady=(3, 0))
+        ttk.Label(guest_fields, text=self.app.guest_name, style="Panel.TLabel", wraplength=205).grid(
+            row=1, column=0, sticky="w", padx=(0, 8), pady=(3, 0))
         ttk.Label(guest_fields, text=f"Table {self.app.table_number}", style="Total.TLabel").grid(
             row=1, column=1, sticky="w", pady=(3, 0))
         self.place_button = ttk.Button(panel, text="Place order", style="Accent.TButton",
@@ -128,8 +127,11 @@ class OrderPage(ttk.Frame):
         self.progress.grid(row=6, column=0, sticky="ew", pady=(0, 16))
         ttk.Button(panel, text="View my receipt", command=self.app.action(self.view_receipt)).grid(
             row=7, column=0, sticky="w")
-        ttk.Button(panel, text="Next guest", style="Accent.TButton", command=self.app.action(self.next_guest)).grid(
-            row=8, column=0, sticky="w", pady=(12, 0))
+        actions = ttk.Frame(panel, style="Panel.TFrame")
+        actions.grid(row=8, column=0, sticky="w", pady=(12, 0))
+        ttk.Button(actions, text="Order again", style="Accent.TButton",
+                   command=self.app.action(self.next_guest)).pack(side="left")
+        ttk.Button(actions, text="Next guest", command=self.app.logout).pack(side="left", padx=(6, 0))
 
     def refresh(self, apply_search=True):
         keyword = self.search.get().strip() if apply_search else self.active_search
@@ -235,9 +237,9 @@ class OrderPage(ttk.Frame):
         count = self.piece_count()
         if not 1 <= count <= MAX_PIECES:
             raise ValueError("Add 1 to 4 pieces to your order.")
-        name = self.customer_name.get().strip()
+        name = self.app.guest_name.strip()
         if not 1 <= len(name) <= 80:
-            raise ValueError("Enter your name, up to 80 characters.")
+            raise ValueError("Choose Next guest and enter a name of 1 to 80 characters.")
         # Concurrent first orders for the same guest can deadlock while reserving their name.
         for attempt in range(2):
             try:
@@ -268,7 +270,7 @@ class OrderPage(ttk.Frame):
                         "ORDER BY customer_id LIMIT 2 FOR UPDATE", (name, table_number))
             matches = cur.fetchall()
             if len(matches) > 1:
-                raise ValueError("This table has two guests with that name. Enter a more specific name.")
+                raise ValueError("This table has two guests with that name. Choose Next guest and use a more specific name.")
             if matches:
                 customer_id = matches[0][0]
             else:
@@ -308,19 +310,11 @@ class OrderPage(ttk.Frame):
         if self.current_order_id is not None:
             self.app.bill_report(self.current_order_id)
 
-    def confirm_next_guest(self):
-        if self.cart or self.customer_name.get().strip():
-            if not messagebox.askyesno("Start a new order?", "Clear this guest's draft and start a new order?",
-                                       default="no", parent=self):
-                return
-        self.next_guest()
-
     def next_guest(self):
         self.current_order_id = None
         self.current_order_number = None
         self.cart.clear()
-        for value in (self.search, self.customer_name, self.receipt_title,
-                      self.receipt_total, self.delivery_text):
+        for value in (self.search, self.receipt_title, self.receipt_total, self.delivery_text):
             value.set("")
         self.progress["value"] = 0
         self.receipt.grid_remove()

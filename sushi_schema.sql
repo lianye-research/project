@@ -336,3 +336,11 @@ SELECT p.order_id, f.food_id, f.food_name, p.unit_price,
 FROM order_piece AS p
 JOIN food AS f ON f.food_id = p.food_id
 GROUP BY p.order_id, f.food_id, f.food_name, p.unit_price;
+
+CREATE TABLE IF NOT EXISTS sushi_admin (
+    admin_id INT AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL,
+    password_hash VARCHAR(200) NOT NULL,
+    CONSTRAINT uq_sushi_admin_username UNIQUE (username),
+    CONSTRAINT chk_sushi_admin_username CHECK (REGEXP_LIKE(username, '[^[:space:]]'))
+) ENGINE = InnoDB;

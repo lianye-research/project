@@ -1,5 +1,8 @@
 import argparse
+import hashlib
+import hmac
 import os
+import secrets
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
@@ -7,6 +10,7 @@ from tkinter import messagebox, simpledialog, ttk
 import pymysql
 
 from sushi_customer_order import OrderPage
+from sushi_login import LoginPage
 from sushi_management import CustomerPage, MenuPage
 from sushi_widgets import INK, apply_style, make_table
 
@@ -14,37 +18,126 @@ from sushi_widgets import INK, apply_style, make_table
 DISPATCH_SECONDS = 2
 DELIVERY_SECONDS = 8
 MAX_TABLE_NUMBER = 2_147_483_647  # table_number is a signed MySQL INT.
+PASSWORD_HASH_ROUNDS = 600_000
 
 
 class SushiOrdering:
     def __init__(self, root, staff=False, *, table_number=None):
-        if not staff and (type(table_number) is not int or not 1 <= table_number <= MAX_TABLE_NUMBER):
-            raise ValueError(f"Start the guest device with a table number from 1 to {MAX_TABLE_NUMBER}, e.g. --table 7.")
+        if table_number is not None and (type(table_number) is not int or not 1 <= table_number <= MAX_TABLE_NUMBER):
+            raise ValueError(f"Use a table number from 1 to {MAX_TABLE_NUMBER}.")
         self.root = root
-        self.staff = staff
         self.table_number = table_number
         self.password = os.getenv("MYSQL_PASSWORD")
-        self.order_page = None
-        self.pages = {}
-        self.active_page = None
-        self.navigation = {}
+        self.setup_user = os.getenv("SUSHI_SETUP_USER", "root")
+        self.menu_poll_id = None
         self.sans, self.serif = apply_style(root)
-        root.title("Sushi House | Staff" if staff else f"Sushi House | Table {table_number}")
         width = min(1180, root.winfo_screenwidth() - 48)
         height = min(740, root.winfo_screenheight() - 85)
-        root.geometry(f"{width}x{height}")
         large_text = float(root.tk.call("tk", "scaling")) >= 2.4
-        root.minsize(min(1024 if large_text else 900, width), min(640 if large_text else 580, height))
+        self.workspace_geometry = f"{width}x{height}"
+        self.workspace_minimum = (min(1024 if large_text else 900, width), min(640 if large_text else 580, height))
+        self.workspace_maximized = False
         root.columnconfigure(0, weight=1)
         root.rowconfigure(1, weight=1)
+        self.show_login(prefer_staff=staff)
+
+    def clear_screen(self):
+        if self.menu_poll_id is not None:
+            self.root.after_cancel(self.menu_poll_id)
+            self.menu_poll_id = None
+        # Includes open receipts and staff report windows from the previous session.
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.active_page = self.order_page = None
+        self.pages = {}
+        self.navigation = {}
+
+    def show_login(self, prefer_staff=False):
+        self.clear_screen()
+        self.staff = False
+        self.guest_name = ""
+        if self.root.state() == "zoomed":
+            self.root.state("normal")
+        self.root.minsize(1, 1)
+        self.root.geometry("")  # Let each sign-in form request the space it needs.
+        self.root.title("Sushi House | Sign in")
+        login = LoginPage(self.root, self, prefer_staff=prefer_staff)
+        login.grid(row=0, column=0, rowspan=2, sticky="nsew")
+
+    def enter_guest(self, name):
+        name = name.strip()
+        if self.table_number is None:
+            raise ValueError("Ask the administrator to set this device's table first.")
+        if not 1 <= len(name) <= 80:
+            raise ValueError("Enter your name, up to 80 characters.")
+        self.guest_name = name
+        self.open_workspace(staff=False)
+
+    def admin_register(self, username, password, setup_password):
+        username = username.strip()
+        if not 1 <= len(username) <= 64 or not 8 <= len(password) <= 256:
+            raise ValueError("Use a username of 1–64 characters and a password of 8–256 characters.")
+        if not setup_password:
+            raise ValueError("Enter the MySQL setup password to authorize this administrator.")
+        try:
+            con = self.database_connection(self.setup_user, setup_password)
+        except pymysql.OperationalError as error:
+            if error.args[0] == 1045:
+                raise ValueError("The MySQL setup password was not accepted.") from None
+            raise
+        with con, con.cursor() as cur:
+            salt = secrets.token_bytes(16)
+            digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_HASH_ROUNDS)
+            encoded = f"pbkdf2_sha256${PASSWORD_HASH_ROUNDS}${salt.hex()}${digest.hex()}"
+            try:
+                cur.execute("INSERT INTO sushi_admin (username, password_hash) VALUES (%s, %s)", (username, encoded))
+            except pymysql.IntegrityError as error:
+                if error.args[0] == 1062:
+                    raise ValueError("That administrator username is already registered.") from None
+                raise
+            con.commit()
+        if self.setup_user == os.getenv("MYSQL_USER", "root"):
+            self.password = setup_password
+
+    def admin_sign_in(self, username, password):
+        username = username.strip()
+        if not 1 <= len(username) <= 64 or not 1 <= len(password) <= 256:
+            raise ValueError("Enter your administrator username and password.")
+        with self.connect_db() as con, con.cursor() as cur:
+            cur.execute("SELECT password_hash FROM sushi_admin WHERE username=%s", (username,))
+            row = cur.fetchone()
+        if row:
+            algorithm, rounds, salt, expected = row[0].split("$")
+            if algorithm == "pbkdf2_sha256" and rounds == str(PASSWORD_HASH_ROUNDS):
+                got = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(rounds))
+                if hmac.compare_digest(got.hex(), expected):
+                    self.open_workspace(staff=True)
+                    return
+        raise ValueError("The administrator username or password is incorrect.")
+
+    def open_workspace(self, *, staff):
+        self.clear_screen()
+        self.staff = staff
+        self.root.minsize(*self.workspace_minimum)
+        self.root.geometry(self.workspace_geometry)
+        if self.workspace_maximized:
+            self.root.state("zoomed")
+        self.root.title("Sushi House | Staff" if staff else f"Sushi House | Table {self.table_number}")
         self.build_header()
-        body = ttk.Frame(root, padding=(18, 14, 18, 16))
+        body = ttk.Frame(self.root, padding=(18, 14, 18, 16))
         body.grid(row=1, column=0, sticky="nsew")
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
         if staff:
             self.pages = {"customers": CustomerPage(body, self), "menu": MenuPage(body, self)}
             first = "customers"
+            footer = ttk.Frame(self.root, padding=(18, 0, 18, 8))
+            footer.grid(row=2, column=0, sticky="ew")
+            self.table_label = ttk.Label(footer)
+            self.table_label.pack(side="left")
+            self.update_table_label()
+            ttk.Button(footer, text="Set device table", command=self.set_device_table).pack(side="left", padx=8)
+            ttk.Button(footer, text="Sign out", command=self.logout).pack(side="right")
         else:
             self.order_page = OrderPage(body, self)
             self.pages = {"order": self.order_page}
@@ -52,7 +145,33 @@ class SushiOrdering:
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nsew")
         self.switch_page(first, refresh=False)
-        root.after_idle(self.action(self.open_session))
+        try:
+            self.open_session()
+        except (pymysql.MySQLError, ValueError):
+            self.show_login(prefer_staff=staff)
+            raise
+
+    def update_table_label(self):
+        self.table_label.configure(text=f"Table {self.table_number}" if self.table_number else "Table not set")
+
+    def set_device_table(self):
+        if self.staff:
+            number = simpledialog.askinteger("Device table", "Table number for this device:",
+                                             initialvalue=self.table_number or 1, minvalue=1,
+                                             maxvalue=MAX_TABLE_NUMBER, parent=self.root)
+            if number is not None:
+                self.table_number = number
+                self.update_table_label()
+
+    def logout(self):
+        if self.order_page is not None and self.order_page.cart:
+            if not messagebox.askyesno("Leave order?", "Discard this draft and return to sign in?",
+                                       default="no", parent=self.root):
+                return
+        self.workspace_maximized = self.root.state() == "zoomed"
+        if not self.workspace_maximized:
+            self.workspace_geometry = f"{self.root.winfo_width()}x{self.root.winfo_height()}"
+        self.show_login(prefer_staff=self.table_number is None)
 
     def build_header(self):
         bar = tk.Frame(self.root, bg=INK, height=98)
@@ -106,7 +225,7 @@ class SushiOrdering:
         for order_id, table_number, elapsed in pending:
             self.start_delivery(order_id, table_number, max(0, elapsed))
         if self.order_page is not None:
-            self.root.after(12000, self.poll_menu)
+            self.menu_poll_id = self.root.after(12000, self.poll_menu)
 
     def action(self, callback):
         def run(*args):
@@ -124,17 +243,30 @@ class SushiOrdering:
                 messagebox.showerror("MySQL", message, parent=self.root)
         return run
 
-    def connect_db(self):
-        user = os.getenv("MYSQL_USER", "root")
-        host = os.getenv("MYSQL_HOST", "localhost")
-        if self.password is None:
-            self.password = simpledialog.askstring("Restaurant database", f"MySQL password for {user}@{host}:",
-                                                   show="*", parent=self.root)
-            if self.password is None:
-                raise ValueError("Connect to the restaurant database to continue.")
-        return pymysql.connect(host=host, port=int(os.getenv("MYSQL_PORT", "3306")), user=user,
-                               password=self.password, database="sushi_ordering",
+    def database_connection(self, user, password):
+        return pymysql.connect(host=os.getenv("MYSQL_HOST", "localhost"), port=int(os.getenv("MYSQL_PORT", "3306")),
+                               user=user, password=password, database="sushi_ordering",
                                charset="utf8mb4", connect_timeout=5)
+
+    def configure_database(self):
+        user = os.getenv("MYSQL_USER", "root")
+        password = simpledialog.askstring("Database connection", f"MySQL password for {user}:",
+                                          show="*", parent=self.root)
+        if password is None:
+            return
+        try:
+            with self.database_connection(user, password):
+                self.password = password
+        except pymysql.OperationalError as error:
+            if error.args[0] == 1045:
+                raise ValueError("The MySQL password was not accepted.") from None
+            raise
+        messagebox.showinfo("Database connection", "This device is connected.", parent=self.root)
+
+    def connect_db(self):
+        if self.password is None:
+            raise ValueError("Ask staff to open Administrator → Database connection to connect this device.")
+        return self.database_connection(os.getenv("MYSQL_USER", "root"), self.password)
 
     def poll_menu(self):
         # Staff may be editing the menu on a separate computer during service.
@@ -148,13 +280,16 @@ class SushiOrdering:
         except pymysql.MySQLError:
             pass  # Keep the displayed menu; checkout also checks live prices and availability.
         finally:
-            self.root.after(12000, self.poll_menu)
+            if self.order_page is not None:
+                self.menu_poll_id = self.root.after(12000, self.poll_menu)
 
     def start_delivery(self, order_id, table_number, elapsed=0):
         # The database keeps the destination and queue when the application closes.
-        if self.order_page is not None:
-            self.root.after(max(0, DISPATCH_SECONDS - elapsed) * 1000, self.order_page.delivery_update,
-                            order_id, table_number, "On the way")
+        if self.order_page is not None and self.order_page.current_order_id == order_id:
+            def mark_dispatched():
+                if self.order_page is not None:
+                    self.order_page.delivery_update(order_id, table_number, "On the way")
+            self.root.after(max(0, DISPATCH_SECONDS - elapsed) * 1000, mark_dispatched)
         self.root.after(max(0, DELIVERY_SECONDS - elapsed) * 1000,
                         self.action(self.finish_delivery), order_id, table_number)
 
@@ -197,6 +332,8 @@ class SushiOrdering:
         return window, frame
 
     def bill_report(self, order_id):
+        if not self.staff and (self.order_page is None or self.order_page.current_order_id != order_id):
+            raise ValueError("Select your current receipt.")
         with self.connect_db() as con, con.cursor() as cur:
             cur.execute("SELECT customer_name, delivery_table, total_pieces, bill_total, gift, order_number "
                         "FROM v_order_bill WHERE order_id=%s", (order_id,))
@@ -221,6 +358,8 @@ class SushiOrdering:
         window.grab_set()
 
     def order_history(self):
+        if not self.staff:
+            raise ValueError("Sign in as an administrator to view order history.")
         window, frame = self.report_window("Order history", "820x550")
         query = tk.StringVar(window)
         gift = tk.StringVar(window)
@@ -368,6 +507,8 @@ class SushiOrdering:
         refresh()
 
     def sales_report(self):
+        if not self.staff:
+            raise ValueError("Sign in as an administrator to view sales.")
         with self.connect_db() as con, con.cursor() as cur:
             cur.execute("SELECT f.food_name, COUNT(p.food_id), COALESCE(SUM(p.unit_price), 0) "
                         "FROM food AS f LEFT JOIN order_piece AS p ON p.food_id=f.food_id "
@@ -383,8 +524,8 @@ class SushiOrdering:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Sushi House ordering and management")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--staff", action="store_true", help="open customer and menu management")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--staff", action="store_true", help="open the administrator sign-in page")
     mode.add_argument("--table", type=int, metavar="NUMBER", help="bind the guest device to its dining table")
     options = parser.parse_args()
     if options.table is not None and not 1 <= options.table <= MAX_TABLE_NUMBER:
